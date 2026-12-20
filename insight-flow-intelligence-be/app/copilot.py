@@ -1,11 +1,32 @@
 import json
+import logging
 
 from openai import OpenAI
+from psycopg import Error as DatabaseError
 
 from .config import get_settings
-from .dashboard import execute_widget_plan
+from .dashboard import WidgetFieldError, execute_widget_plan
 from .schemas import CopilotInsight, CopilotPlan, CopilotResponse, WidgetPlan
 from .sql_guard import UnsafeQueryError, validate_and_limit_sql
+
+logger = logging.getLogger(__name__)
+
+
+class CopilotError(ValueError):
+    """The request could not be turned into a dashboard (shown to the user)."""
+
+
+class CopilotUnavailableError(RuntimeError):
+    """The language model could not be reached or did not return a plan."""
+
+
+def _client() -> OpenAI:
+    settings = get_settings()
+    return OpenAI(
+        api_key=settings.openai_api_key,
+        timeout=settings.openai_timeout_seconds,
+        max_retries=1,
+    )
 
 
 SCHEMA_CONTEXT = """
@@ -78,8 +99,7 @@ def _parsed_plan(response) -> CopilotPlan:
 
 def _openai_plan(prompt: str) -> CopilotPlan:
     settings = get_settings()
-    client = OpenAI(api_key=settings.openai_api_key)
-    response = client.responses.parse(
+    response = _client().responses.parse(
         model=settings.openai_model,
         reasoning={"effort": "low"},
         input=[
@@ -101,7 +121,7 @@ def _openai_insight(prompt: str, plan: CopilotPlan, results: list) -> str:
         }
         for widget in results
     ]
-    response = OpenAI(api_key=settings.openai_api_key).responses.parse(
+    response = _client().responses.parse(
         model=settings.openai_model,
         reasoning={"effort": "low"},
         input=[
@@ -223,10 +243,29 @@ def _demo_plan(prompt: str) -> CopilotPlan:
     )
 
 
+def _widget_error(exc: Exception) -> str:
+    if isinstance(exc, (UnsafeQueryError, WidgetFieldError)):
+        return str(exc)
+    if isinstance(exc, DatabaseError):
+        # The first line names the problem (e.g. an unknown column) without
+        # dumping connection details or the whole server context.
+        return str(exc).strip().splitlines()[0] if str(exc).strip() else "query failed"
+    return "the query could not be run"
+
+
 def run_copilot(prompt: str) -> CopilotResponse:
     settings = get_settings()
-    mode = "openai" if settings.openai_api_key else "demo"
-    plan = _openai_plan(prompt) if settings.openai_api_key else _demo_plan(prompt)
+    mode = settings.copilot_mode
+    if mode == "openai":
+        try:
+            plan = _openai_plan(prompt)
+        except Exception as exc:
+            logger.exception("OpenAI planner failed")
+            raise CopilotUnavailableError(
+                "Copilot could not plan this dashboard right now. Please try again."
+            ) from exc
+    else:
+        plan = _demo_plan(prompt)
 
     results = []
     errors = []
@@ -234,20 +273,22 @@ def run_copilot(prompt: str) -> CopilotResponse:
         try:
             safe_sql = validate_and_limit_sql(widget_plan.sql)
             results.append(execute_widget_plan(widget_plan, safe_sql, index))
-        except (UnsafeQueryError, Exception) as exc:
-            errors.append(f"{widget_plan.title}: {exc}")
+        except Exception as exc:
+            logger.warning("Widget %r failed: %s", widget_plan.title, exc)
+            errors.append(f"{widget_plan.title}: {_widget_error(exc)}")
 
     if not results:
         detail = "; ".join(errors) or "No valid widgets were generated"
-        raise ValueError(detail)
+        raise CopilotError(detail)
 
     message = plan.message
-    if settings.openai_api_key:
+    if mode == "openai":
         try:
             message = _openai_insight(prompt, plan, results)
         except Exception:
             # The queried dashboard is still useful if the optional narrative
             # call fails or times out.
+            logger.warning("OpenAI insight step failed", exc_info=True)
             message = plan.message
     if errors:
         message += f" Có {len(errors)} visual không thể tạo do truy vấn không hợp lệ."

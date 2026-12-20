@@ -6,7 +6,8 @@ import { ArrowUp, Sparkles } from "lucide-react";
 
 interface CopilotBarProps {
   disabled: boolean;
-  onSubmit: (prompt: string) => Promise<void>;
+  /** Resolves to false when the request failed, so the prompt can be restored. */
+  onSubmit: (prompt: string) => Promise<boolean>;
 }
 
 
@@ -25,7 +26,8 @@ export function CopilotBar({ disabled, onSubmit }: CopilotBarProps) {
     const value = prompt.trim();
     if (!value || disabled) return;
     setPrompt("");
-    await onSubmit(value);
+    const succeeded = await onSubmit(value);
+    if (!succeeded) setPrompt((current) => current || value);
   };
 
   return (

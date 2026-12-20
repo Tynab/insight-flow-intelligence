@@ -1,7 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
-
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ChartType = Literal["bar", "line", "area", "pie", "scatter", "table", "kpi"]
 NumberFormat = Literal["number", "integer", "decimal", "percent", "compact"]
@@ -41,6 +40,8 @@ class CopilotInsight(BaseModel):
 
 
 class CopilotRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     prompt: str = Field(min_length=3, max_length=1_000)
 
 
