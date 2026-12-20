@@ -3,10 +3,13 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
+from . import __version__
 from .config import get_settings
-from .copilot import run_copilot
+from .copilot import CopilotError, CopilotUnavailableError, run_copilot
 from .dashboard import get_overview_dashboard
 from .database import fetch_value
 from .schemas import (
@@ -17,37 +20,49 @@ from .schemas import (
 )
 from .seed import seed_database
 
-
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    await asyncio.to_thread(seed_database)
+    try:
+        await asyncio.to_thread(seed_database)
+    except Exception:
+        # Keep the API up so /health can explain what is wrong instead of the
+        # container restarting in a loop.
+        logger.exception("Could not prepare the database")
     yield
 
 
 app = FastAPI(
     title=settings.app_name,
-    version="0.1.0",
+    version=__version__,
     lifespan=lifespan,
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[settings.frontend_origin],
-    allow_credentials=True,
+    allow_origins=settings.frontend_origins,
+    allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type"],
 )
 
 
 @app.get("/health")
-def health() -> dict:
-    return {
-        "status": "ok",
-        "database": "ok" if fetch_value("SELECT 1 AS value") == 1 else "error",
-    }
+def health():
+    try:
+        database_ok = fetch_value("SELECT 1 AS value") == 1
+        shows = fetch_value("SELECT COUNT(*) AS value FROM shows") if database_ok else 0
+    except Exception:
+        logger.warning("Health check could not reach the database", exc_info=True)
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "database": "error", "dataset": "unknown"},
+        )
+    dataset = "loaded" if shows else "empty"
+    return {"status": "ok", "database": "ok", "dataset": dataset}
 
 
 @app.get("/api/meta", response_model=MetaResponse)
@@ -55,20 +70,34 @@ def meta() -> MetaResponse:
     return MetaResponse(
         app_name=settings.app_name,
         model=settings.openai_model,
-        copilot_mode="openai" if settings.openai_api_key else "demo",
+        copilot_mode=settings.copilot_mode,
         dataset="TMDB TV Shows",
     )
 
 
 @app.get("/api/dashboard/overview", response_model=DashboardResponse)
 def overview() -> DashboardResponse:
-    return get_overview_dashboard()
+    try:
+        return get_overview_dashboard()
+    except Exception as exc:
+        logger.exception("Overview dashboard failed")
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "The dashboard data is not available. "
+                "Check that the database is running and the dataset is loaded."
+            ),
+        ) from exc
 
 
 @app.post("/api/copilot/query", response_model=CopilotResponse)
-def copilot_query(request: CopilotRequest) -> CopilotResponse:
+async def copilot_query(request: CopilotRequest) -> CopilotResponse:
     try:
-        return run_copilot(request.prompt)
-    except Exception as exc:
-        logging.exception("Copilot request failed")
+        return await run_in_threadpool(run_copilot, request.prompt)
+    except CopilotError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except CopilotUnavailableError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Copilot request failed")
+        raise HTTPException(status_code=500, detail="Copilot request failed unexpectedly.") from exc

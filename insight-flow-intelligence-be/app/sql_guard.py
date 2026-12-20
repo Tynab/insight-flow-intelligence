@@ -1,29 +1,99 @@
-import re
+"""Validation for SQL written by the Copilot planner.
 
-from sqlglot import exp, parse_one
+The planner is an LLM, so every statement is treated as untrusted input. The
+guard parses the statement and only accepts a single read-only SELECT (or
+WITH ... SELECT) over the analytics tables. It is one layer of defence: the
+database layer also runs every query inside a READ ONLY transaction with a
+statement timeout and a row cap.
+"""
+
+from sqlglot import exp, parse
 from sqlglot.errors import ParseError
 
 from .config import get_settings
 
+ALLOWED_TABLES = frozenset(
+    {
+        "shows",
+        "show_votes",
+        "air_dates",
+        "genre_types",
+        "genres",
+        "created_by_types",
+        "created_by",
+        "production_company_types",
+        "production_companies",
+        "production_country_types",
+        "production_countries",
+    }
+)
 
-ALLOWED_TABLES = {
-    "shows",
-    "show_votes",
-    "air_dates",
-    "genre_types",
-    "genres",
-    "created_by_types",
-    "created_by",
-    "production_company_types",
-    "production_companies",
-    "production_country_types",
-    "production_countries",
-}
+ALLOWED_SCHEMAS = frozenset({"", "public"})
 
-FORBIDDEN_PATTERN = re.compile(
-    r"\b(insert|update|delete|drop|alter|create|truncate|replace|merge|copy|"
-    r"grant|revoke|call|execute|vacuum|analyze|refresh|set|show)\b",
-    re.IGNORECASE,
+# Functions sqlglot does not model as a typed expression come through as
+# ``exp.Anonymous``. Only these well-known, side-effect free PostgreSQL
+# functions may be used that way.
+ALLOWED_ANONYMOUS_FUNCTIONS = frozenset(
+    {
+        "age",
+        "btrim",
+        "char_length",
+        "date_part",
+        "initcap",
+        "justify_days",
+        "make_date",
+        "make_interval",
+        "regexp_replace",
+        "to_date",
+        "to_number",
+        "width_bucket",
+    }
+)
+
+# Never allowed, whatever sqlglot calls them: server administration, file and
+# large-object access, configuration, sleeping and remote connections.
+FORBIDDEN_FUNCTION_PREFIXES = (
+    "pg_",
+    "lo_",
+    "dblink",
+    "set_config",
+    "current_setting",
+    "query_to_xml",
+    "table_to_xml",
+    "cursor_to_xml",
+    "database_to_xml",
+    "schema_to_xml",
+    "txid_",
+    "inet_",
+    "version",
+)
+
+
+def _node_classes(*names: str) -> tuple[type, ...]:
+    return tuple(getattr(exp, name) for name in names if hasattr(exp, name))
+
+
+FORBIDDEN_NODES = _node_classes(
+    "Insert",
+    "Update",
+    "Delete",
+    "Merge",
+    "Drop",
+    "Create",
+    "Alter",
+    "TruncateTable",
+    "Copy",
+    "Command",
+    "Set",
+    "Grant",
+    "Into",
+    "Lock",
+    "Transaction",
+    "Commit",
+    "Rollback",
+    "Use",
+    "Pragma",
+    "LoadData",
 )
 
 
@@ -31,29 +101,33 @@ class UnsafeQueryError(ValueError):
     pass
 
 
-def validate_and_limit_sql(sql: str) -> str:
-    candidate = sql.strip().rstrip(";").strip()
-    if not candidate:
-        raise UnsafeQueryError("The query is empty")
-    if ";" in candidate:
-        raise UnsafeQueryError("Only one SQL statement is allowed")
-    if FORBIDDEN_PATTERN.search(candidate):
-        raise UnsafeQueryError("Only read-only SELECT queries are allowed")
+def _function_name(node: exp.Func) -> str:
+    if isinstance(node, exp.Anonymous):
+        return str(node.name).lower()
+    return node.sql_name().lower()
 
-    try:
-        expression = parse_one(candidate, read="postgres")
-    except ParseError as exc:
-        raise UnsafeQueryError(f"Invalid PostgreSQL query: {exc}") from exc
 
-    if not isinstance(expression, (exp.Select, exp.Union)):
-        raise UnsafeQueryError("The query must be a SELECT statement")
+def _check_functions(expression: exp.Expression) -> None:
+    for node in expression.find_all(exp.Func):
+        name = _function_name(node)
+        if name.startswith(FORBIDDEN_FUNCTION_PREFIXES):
+            raise UnsafeQueryError(f"Function is not allowed: {name}")
+        if isinstance(node, exp.Anonymous) and name not in ALLOWED_ANONYMOUS_FUNCTIONS:
+            raise UnsafeQueryError(f"Function is not allowed: {name}")
 
+
+def _check_tables(expression: exp.Expression) -> None:
     cte_names = {cte.alias_or_name.lower() for cte in expression.find_all(exp.CTE)}
-    referenced_tables = {
-        table.name.lower()
-        for table in expression.find_all(exp.Table)
-        if table.name.lower() not in cte_names
-    }
+    referenced_tables: set[str] = set()
+    for table in expression.find_all(exp.Table):
+        name = table.name.lower()
+        if not name:
+            raise UnsafeQueryError("Only analytics tables can be queried")
+        if table.args.get("catalog") or table.db.lower() not in ALLOWED_SCHEMAS:
+            raise UnsafeQueryError(f"Query references an unknown schema: {table.sql()}")
+        if name not in cte_names:
+            referenced_tables.add(name)
+
     unknown_tables = referenced_tables - ALLOWED_TABLES
     if unknown_tables:
         names = ", ".join(sorted(unknown_tables))
@@ -61,14 +135,41 @@ def validate_and_limit_sql(sql: str) -> str:
     if not referenced_tables:
         raise UnsafeQueryError("The query must read from an analytics table")
 
-    limit = expression.args.get("limit")
-    max_rows = get_settings().max_query_rows
-    if limit is None:
-        expression = expression.limit(max_rows)
-    else:
-        limit_value = limit.expression
-        if isinstance(limit_value, exp.Literal) and limit_value.is_int:
-            if int(limit_value.this) > max_rows:
-                expression.set("limit", exp.Limit(expression=exp.Literal.number(max_rows)))
 
+def _apply_row_limit(expression: exp.Query, max_rows: int) -> exp.Query:
+    limit = expression.args.get("limit")
+    if limit is None:
+        return expression.limit(max_rows)
+    value = limit.expression
+    if not (isinstance(value, exp.Literal) and value.is_int and int(value.this) <= max_rows):
+        expression.set("limit", exp.Limit(expression=exp.Literal.number(max_rows)))
+    return expression
+
+
+def validate_and_limit_sql(sql: str) -> str:
+    """Return a normalised, row-limited copy of ``sql`` or raise ``UnsafeQueryError``."""
+
+    candidate = (sql or "").strip().rstrip(";").strip()
+    if not candidate:
+        raise UnsafeQueryError("The query is empty")
+
+    try:
+        statements = [statement for statement in parse(candidate, read="postgres") if statement]
+    except ParseError as exc:
+        raise UnsafeQueryError(f"Invalid PostgreSQL query: {exc}") from exc
+    if len(statements) != 1:
+        raise UnsafeQueryError("Only one SQL statement is allowed")
+    expression = statements[0]
+
+    if not isinstance(expression, (exp.Select, exp.Union)):
+        raise UnsafeQueryError("The query must be a SELECT statement")
+    if FORBIDDEN_NODES and expression.find(*FORBIDDEN_NODES) is not None:
+        raise UnsafeQueryError("Only read-only SELECT queries are allowed")
+    if any(select.args.get("locks") for select in expression.find_all(exp.Select)):
+        raise UnsafeQueryError("Row locking clauses are not allowed")
+
+    _check_functions(expression)
+    _check_tables(expression)
+
+    expression = _apply_row_limit(expression, get_settings().max_query_rows)
     return expression.sql(dialect="postgres")

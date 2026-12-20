@@ -4,6 +4,19 @@ from .database import fetch_all
 from .schemas import DashboardResponse, WidgetPlan, WidgetResult
 
 
+class WidgetFieldError(ValueError):
+    """The plan names a column that the query did not return."""
+
+
+def _check_fields(plan: WidgetPlan, columns: set[str]) -> None:
+    if plan.chart_type in {"kpi", "table"}:
+        return
+    wanted = [plan.x_field, *plan.y_fields, plan.series_field]
+    missing = sorted({field for field in wanted if field and field not in columns})
+    if missing:
+        raise WidgetFieldError(f"query result has no column named {', '.join(missing)}")
+
+
 def _layout(index: int, chart_type: str) -> dict[str, int]:
     if chart_type == "kpi":
         return {"x": (index % 4) * 3, "y": 0, "w": 3, "h": 3}
@@ -23,6 +36,8 @@ def execute_widget_plan(
     include_sql: bool = True,
 ) -> WidgetResult:
     data = fetch_all(sql)
+    if data:
+        _check_fields(plan, set(data[0]))
     value_field = plan.value_field
     if plan.chart_type == "kpi" and data and value_field not in data[0]:
         value_field = next(iter(data[0]))
@@ -55,10 +70,7 @@ OVERVIEW_PLANS = [
         title="Average rating",
         description="Mean audience score across rated titles",
         chart_type="kpi",
-        sql=(
-            "SELECT ROUND(AVG(vote_average)::numeric, 2) AS value "
-            "FROM show_votes WHERE vote_count >= 10"
-        ),
+        sql=("SELECT ROUND(AVG(vote_average)::numeric, 2) AS value FROM show_votes WHERE vote_count >= 10"),
         value_field="value",
         number_format="decimal",
     ),

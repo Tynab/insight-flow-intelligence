@@ -5,7 +5,6 @@ from psycopg import connect
 
 from .config import get_settings
 
-
 logger = logging.getLogger(__name__)
 
 TABLES = {
@@ -19,13 +18,9 @@ TABLES = {
     "genres": "show_id,genre_type_id",
     "created_by_types": "created_by_type_id,created_by_name",
     "created_by": "show_id,created_by_type_id",
-    "production_company_types": (
-        "production_company_type_id,production_company_name"
-    ),
+    "production_company_types": ("production_company_type_id,production_company_name"),
     "production_companies": "show_id,production_company_type_id",
-    "production_country_types": (
-        "production_country_type_id,production_country_name"
-    ),
+    "production_country_types": ("production_country_type_id,production_country_name"),
     "production_countries": "show_id,production_country_type_id",
 }
 
@@ -100,38 +95,57 @@ CREATE INDEX IF NOT EXISTS idx_countries_type ON production_countries (productio
 
 
 def _copy_csv(cursor, table: str, columns: str, csv_path: Path) -> None:
-    copy_sql = (
-        f"COPY {table} ({columns}) FROM STDIN "
-        f"WITH (FORMAT CSV, HEADER TRUE, FORCE_NULL ({columns}))"
-    )
+    copy_sql = f"COPY {table} ({columns}) FROM STDIN WITH (FORMAT CSV, HEADER TRUE, FORCE_NULL ({columns}))"
     with csv_path.open("r", encoding="utf-8-sig", newline="") as source:
         with cursor.copy(copy_sql) as copy:
             while chunk := source.read(1024 * 1024):
                 copy.write(chunk)
 
 
-def seed_database() -> None:
+# Any constant works; it only has to be the same for every API process so that
+# two workers starting together do not load the dataset twice.
+SEED_LOCK_ID = 74_221_901
+
+
+def seed_database() -> bool:
+    """Create the schema and load the CSV dataset once.
+
+    Returns True when the dataset is available. A missing dataset is logged
+    instead of raised, so the API still starts and /health can report it.
+    """
+
     settings = get_settings()
     data_dir = Path(settings.data_dir)
-    if not data_dir.exists():
-        raise FileNotFoundError(f"Dataset directory does not exist: {data_dir}")
 
     with connect(settings.database_url) as connection:
         with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (SEED_LOCK_ID,))
             cursor.execute(SCHEMA_SQL)
             cursor.execute("SELECT COUNT(*) FROM shows")
             if cursor.fetchone()[0] > 0:
                 logger.info("TV shows dataset already loaded")
-                return
+                return True
+
+            missing = [
+                str(data_dir / f"{table}.csv")
+                for table in TABLES
+                if not (data_dir / f"{table}.csv").is_file()
+            ]
+            if missing:
+                connection.commit()
+                logger.warning(
+                    "TV shows dataset not loaded; missing files in %s: %s",
+                    data_dir,
+                    ", ".join(Path(path).name for path in missing),
+                )
+                return False
 
             logger.info("Loading TV shows dataset from %s", data_dir)
             for table, columns in TABLES.items():
-                csv_path = data_dir / f"{table}.csv"
-                if not csv_path.exists():
-                    raise FileNotFoundError(f"Missing dataset file: {csv_path}")
-                _copy_csv(cursor, table, columns, csv_path)
+                _copy_csv(cursor, table, columns, data_dir / f"{table}.csv")
                 logger.info("Loaded %s", table)
 
             cursor.execute(INDEX_SQL)
             connection.commit()
             logger.info("Dataset loading complete")
+            return True
