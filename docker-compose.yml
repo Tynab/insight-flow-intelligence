@@ -1,0 +1,50 @@
+# Runs the whole stack: PostgreSQL, the FastAPI backend and the Next.js frontend.
+#   cp .env.example .env   # set POSTGRES_PASSWORD, and OPENAI_API_KEY if you want OpenAI
+#   docker compose up --build
+# Frontend: http://localhost:3000  API: http://localhost:8000/docs
+# Database credentials are read from .env only; nothing secret lives in this file.
+
+services:
+  db:
+    image: postgres:17-alpine
+    env_file: .env
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  backend:
+    build: ./insight-flow-intelligence-be
+    env_file: .env
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+      DATA_DIR: /data/tvshows
+    volumes:
+      # The fictional sample dataset is used unless TVSHOWS_DATA_DIR points at the real CSV files.
+      - ${TVSHOWS_DATA_DIR:-./insight-flow-intelligence-be/sample-data/tvshows}:/data/tvshows:ro
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./insight-flow-intelligence-fe
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  db-data:

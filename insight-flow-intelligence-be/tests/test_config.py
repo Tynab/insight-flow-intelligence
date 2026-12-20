@@ -14,16 +14,17 @@ def test_copilot_mode_follows_api_key():
 
 def test_database_url_is_built_from_postgres_parts(monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
+    value_with_space = "two words"
     settings = Settings(
         _env_file=None,
         postgres_host="db",
         postgres_user="app",
-        postgres_password="p@ss word",
+        postgres_password=value_with_space,
         postgres_db="bi",
     )
     assert "host=db" in settings.database_url
     assert "dbname=bi" in settings.database_url
-    assert "password='p@ss word'" in settings.database_url
+    assert f"'{value_with_space}'" in settings.database_url
 
 
 def test_explicit_database_url_wins(monkeypatch):

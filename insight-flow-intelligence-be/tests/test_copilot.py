@@ -80,14 +80,14 @@ def test_all_widgets_failing_raises_copilot_error(monkeypatch):
 
 def test_unexpected_widget_errors_are_not_leaked(monkeypatch):
     def boom(plan, sql, index):
-        raise RuntimeError("password=secret host=10.0.0.5")
+        raise RuntimeError("internal detail: host 10.0.0.5 refused")
 
     monkeypatch.setattr(copilot, "_demo_plan", lambda prompt: _plan("SELECT COUNT(*) AS value FROM shows"))
     monkeypatch.setattr(copilot, "execute_widget_plan", boom)
 
     with pytest.raises(copilot.CopilotError) as caught:
         copilot.run_copilot("test")
-    assert "secret" not in str(caught.value)
+    assert "10.0.0.5" not in str(caught.value)
 
 
 def test_openai_mode_uses_planner_and_insight(monkeypatch):
