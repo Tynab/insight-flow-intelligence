@@ -10,3 +10,22 @@ def test_copilot_mode_follows_api_key():
     assert Settings(openai_api_key="").copilot_mode == "demo"
     assert Settings(openai_api_key="   ").copilot_mode == "demo"
     assert Settings(openai_api_key="sk-test").copilot_mode == "openai"
+
+
+def test_database_url_is_built_from_postgres_parts(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    settings = Settings(
+        _env_file=None,
+        postgres_host="db",
+        postgres_user="app",
+        postgres_password="p@ss word",
+        postgres_db="bi",
+    )
+    assert "host=db" in settings.database_url
+    assert "dbname=bi" in settings.database_url
+    assert "password='p@ss word'" in settings.database_url
+
+
+def test_explicit_database_url_wins(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u@h/d")
+    assert Settings(_env_file=None, postgres_host="db").database_url == "postgresql://u@h/d"
