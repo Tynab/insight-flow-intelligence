@@ -58,12 +58,14 @@ export function DashboardShell() {
   const { width, containerRef, mounted } = useContainerWidth();
 
   useEffect(() => {
-    Promise.all([api.overview(), api.meta()])
-      .then(([dashboard, metadata]) => {
-        setOverview(dashboard.title, dashboard.subtitle, dashboard.widgets);
-        setMeta(metadata);
-      })
-      .catch((reason: Error) => setError(reason.message));
+    // The model badge is optional; a failing /api/meta must not hide the dashboard.
+    api.meta().then(setMeta).catch(() => setMeta(null));
+    api
+      .overview()
+      .then((dashboard) => setOverview(dashboard.title, dashboard.subtitle, dashboard.widgets))
+      .catch((reason: unknown) =>
+        setError(reason instanceof Error ? reason.message : "Could not load the dashboard"),
+      );
   }, [setError, setOverview]);
 
   const layout = useMemo<Layout>(
@@ -71,13 +73,16 @@ export function DashboardShell() {
     [widgets],
   );
 
-  const askCopilot = async (prompt: string) => {
+  const askCopilot = async (prompt: string): Promise<boolean> => {
+    setError(null);
     setLoading(true);
     try {
       const response = await api.copilot(prompt);
       replaceDashboard(response.title, response.widgets, response.message);
+      return true;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Copilot request failed");
+      return false;
     }
   };
 

@@ -4,143 +4,37 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as echarts from "echarts";
 import { Braces, GripHorizontal, MoreHorizontal, Trash2, X } from "lucide-react";
 
+import { buildOption, formatValue } from "@/lib/chart";
 import type { Widget } from "@/lib/types";
-
-
-const colors = ["#F2C94C", "#65D1C4", "#7BA2FF", "#C58AF9", "#FF8C7A", "#8FD17F"];
-
-
-function formatValue(value: unknown, format: Widget["number_format"]): string {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return String(value ?? "—");
-  if (format === "compact") {
-    return new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(number);
-  }
-  if (format === "integer") return new Intl.NumberFormat("en", { maximumFractionDigits: 0 }).format(number);
-  if (format === "decimal") return new Intl.NumberFormat("en", { maximumFractionDigits: 2 }).format(number);
-  if (format === "percent") return `${number.toFixed(1)}%`;
-  return new Intl.NumberFormat("en", { maximumFractionDigits: 2 }).format(number);
-}
-
-
-function buildOption(widget: Widget): echarts.EChartsOption {
-  const xField = widget.x_field ?? "";
-  const yFields = widget.y_fields ?? [];
-  const labels = widget.data.map((row) => String(row[xField] ?? ""));
-  const common: echarts.EChartsOption = {
-    animationDuration: 500,
-    color: colors,
-    backgroundColor: "transparent",
-    textStyle: { color: "#A6ADB9", fontFamily: "Inter, system-ui, sans-serif" },
-    tooltip: {
-      trigger: widget.chart_type === "pie" ? "item" : "axis",
-      backgroundColor: "#171A20",
-      borderColor: "#343943",
-      textStyle: { color: "#F4F6F8" },
-    },
-    grid: { left: 46, right: 20, top: 24, bottom: 46, containLabel: false },
-  };
-
-  if (widget.chart_type === "pie") {
-    const valueField = yFields[0];
-    return {
-      ...common,
-      legend: { bottom: 0, textStyle: { color: "#8F96A3", fontSize: 10 } },
-      series: [
-        {
-          type: "pie",
-          radius: ["42%", "70%"],
-          center: ["50%", "44%"],
-          itemStyle: { borderColor: "#171A20", borderWidth: 3, borderRadius: 5 },
-          label: { show: false },
-          emphasis: { label: { show: true, color: "#fff", fontWeight: "bold" } },
-          data: widget.data.map((row) => ({ name: String(row[xField]), value: Number(row[valueField]) })),
-        },
-      ],
-    };
-  }
-
-  if (widget.chart_type === "scatter") {
-    const valueField = yFields[0];
-    return {
-      ...common,
-      grid: { left: 54, right: 24, top: 24, bottom: 46 },
-      xAxis: {
-        type: "value",
-        name: xField.replaceAll("_", " "),
-        nameTextStyle: { color: "#7F8793" },
-        axisLine: { lineStyle: { color: "#343943" } },
-        axisLabel: { color: "#7F8793", fontSize: 10 },
-        splitLine: { lineStyle: { color: "#242831", type: "dashed" } },
-      },
-      yAxis: {
-        type: "value",
-        name: valueField?.replaceAll("_", " "),
-        nameTextStyle: { color: "#7F8793" },
-        axisLine: { lineStyle: { color: "#343943" } },
-        axisLabel: { color: "#7F8793", fontSize: 10 },
-        splitLine: { lineStyle: { color: "#242831", type: "dashed" } },
-      },
-      series: [
-        {
-          type: "scatter",
-          symbolSize: 10,
-          data: widget.data.map((row) => [Number(row[xField]), Number(row[valueField])]),
-          itemStyle: { color: colors[1], opacity: 0.78 },
-        },
-      ],
-    };
-  }
-
-  const axisStyle = {
-    axisLine: { lineStyle: { color: "#343943" } },
-    axisTick: { show: false },
-    axisLabel: { color: "#7F8793", fontSize: 10 },
-    splitLine: { lineStyle: { color: "#242831", type: "dashed" as const } },
-  };
-  const seriesType: "bar" | "line" = widget.chart_type === "bar" ? "bar" : "line";
-
-  return {
-    ...common,
-    legend: yFields.length > 1 ? { top: 0, textStyle: { color: "#8F96A3" } } : undefined,
-    xAxis: {
-      type: "category",
-      data: labels,
-      ...axisStyle,
-      axisLabel: { ...axisStyle.axisLabel, rotate: labels.some((label) => label.length > 12) ? 24 : 0 },
-    },
-    yAxis: { type: "value", ...axisStyle },
-    series: yFields.map((field, index) => ({
-      name: field.replaceAll("_", " "),
-      type: seriesType,
-      data: widget.data.map((row) => Number(row[field]) || 0),
-      smooth: widget.chart_type === "line" || widget.chart_type === "area",
-      symbol: "circle",
-      symbolSize: 6,
-      showSymbol: widget.data.length < 30,
-      areaStyle: widget.chart_type === "area" ? { opacity: 0.16 } : undefined,
-      lineStyle: { width: 2.5 },
-      itemStyle: { borderRadius: widget.chart_type === "bar" ? [4, 4, 0, 0] : 0 },
-      color: colors[index % colors.length],
-    })) as echarts.SeriesOption[],
-  };
-}
 
 
 function EChart({ widget }: { widget: Widget }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const option = useMemo(() => buildOption(widget), [widget]);
+  const chartRef = useRef<echarts.ECharts | null>(null);
+  const { data, chart_type, x_field, y_fields, series_field } = widget;
+  // Moving or resizing a widget creates a new widget object but keeps these
+  // fields, so the chart is only redrawn when what it shows changes.
+  const option = useMemo(
+    () => buildOption({ data, chart_type, x_field, y_fields, series_field }),
+    [data, chart_type, x_field, y_fields, series_field],
+  );
 
   useEffect(() => {
-    if (!containerRef.current) return;
-    const chart = echarts.init(containerRef.current, undefined, { renderer: "canvas" });
-    chart.setOption(option);
+    const container = containerRef.current;
+    if (!container) return;
+    const chart = echarts.init(container, undefined, { renderer: "canvas" });
+    chartRef.current = chart;
     const observer = new ResizeObserver(() => chart.resize());
-    observer.observe(containerRef.current);
+    observer.observe(container);
     return () => {
       observer.disconnect();
       chart.dispose();
+      chartRef.current = null;
     };
+  }, []);
+
+  useEffect(() => {
+    chartRef.current?.setOption(option, { notMerge: true });
   }, [option]);
 
   return <div className="h-full min-h-0 w-full" ref={containerRef} />;
