@@ -68,6 +68,14 @@ def seeded_database(empty_database):
     return empty_database
 
 
+@pytest.fixture(autouse=True)
+def _fresh_rate_limit():
+    from app import main
+
+    main.copilot_limiter._hits.clear()
+    yield
+
+
 @pytest.fixture
 def client(seeded_database):
     from fastapi.testclient import TestClient
@@ -76,3 +84,11 @@ def client(seeded_database):
 
     with TestClient(app) as test_client:
         yield test_client
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _close_pool_at_exit():
+    yield
+    from app.database import close_pool
+
+    close_pool()

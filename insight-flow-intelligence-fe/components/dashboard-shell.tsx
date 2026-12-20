@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import ReactGridLayout, {
   type Layout,
   useContainerWidth,
@@ -16,7 +16,7 @@ import {
   Sparkles,
 } from "lucide-react";
 
-import { api } from "@/lib/api";
+import { api, RequestCancelledError } from "@/lib/api";
 import { useDashboardStore } from "@/lib/store";
 import type { MetaResponse } from "@/lib/types";
 import { ChartWidget } from "./chart-widget";
@@ -73,18 +73,36 @@ export function DashboardShell() {
     [widgets],
   );
 
+  const pendingRequest = useRef<AbortController | null>(null);
+
   const askCopilot = async (prompt: string): Promise<boolean> => {
+    pendingRequest.current?.abort();
+    const controller = new AbortController();
+    pendingRequest.current = controller;
     setError(null);
     setLoading(true);
     try {
-      const response = await api.copilot(prompt);
+      const response = await api.copilot(prompt, controller.signal);
+      if (controller.signal.aborted) return true;
       replaceDashboard(response.title, response.widgets, response.message);
       return true;
     } catch (reason) {
+      // A request cancelled by Reset (or by a newer question) is not an error.
+      if (reason instanceof RequestCancelledError || controller.signal.aborted) return true;
       setError(reason instanceof Error ? reason.message : "Copilot request failed");
       return false;
+    } finally {
+      if (pendingRequest.current === controller) pendingRequest.current = null;
     }
   };
+
+  const resetDashboard = () => {
+    pendingRequest.current?.abort();
+    pendingRequest.current = null;
+    reset();
+  };
+
+  useEffect(() => () => pendingRequest.current?.abort(), []);
 
   return (
     <div className="min-h-screen">
@@ -113,7 +131,7 @@ export function DashboardShell() {
               <h1 className="text-3xl font-semibold tracking-[-0.04em] text-white md:text-[38px]">{title}</h1>
               <p className="mt-2 text-sm text-[#858d99]">{subtitle}</p>
             </div>
-            <button className="flex h-9 items-center gap-2 self-start whitespace-nowrap rounded-xl border border-[#30353e] bg-[#15181d] px-3 text-xs text-[#aab0ba] transition hover:border-[#565d69] hover:text-white lg:self-auto" onClick={reset} type="button"><RefreshCcw size={14} /> Reset dashboard</button>
+            <button className="flex h-9 items-center gap-2 self-start whitespace-nowrap rounded-xl border border-[#30353e] bg-[#15181d] px-3 text-xs text-[#aab0ba] transition hover:border-[#565d69] hover:text-white lg:self-auto" onClick={resetDashboard} type="button"><RefreshCcw size={14} /> Reset dashboard</button>
           </div>
 
           <div className="mt-7">

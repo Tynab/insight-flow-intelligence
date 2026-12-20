@@ -8,7 +8,8 @@ export interface WidgetLayout {
   h: number;
 }
 
-export interface Widget {
+/** A widget as the API returns it. Placement on the grid is decided here, in the browser. */
+export interface ApiWidget {
   id: string;
   title: string;
   description: string;
@@ -20,20 +21,23 @@ export interface Widget {
   number_format: NumberFormat;
   data: Record<string, unknown>[];
   sql?: string | null;
+}
+
+export interface Widget extends ApiWidget {
   layout: WidgetLayout;
 }
 
 export interface DashboardResponse {
   title: string;
   subtitle: string;
-  widgets: Widget[];
+  widgets: ApiWidget[];
 }
 
 export interface CopilotResponse {
   title: string;
   message: string;
   mode: "openai" | "demo";
-  widgets: Widget[];
+  widgets: ApiWidget[];
 }
 
 export interface MetaResponse {

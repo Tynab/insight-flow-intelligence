@@ -29,6 +29,16 @@ def test_strips_trailing_semicolon():
     assert validate_and_limit_sql("SELECT name FROM shows;").startswith("SELECT name FROM shows")
 
 
+def test_allows_nested_and_recursive_ctes():
+    validate_and_limit_sql(
+        "WITH x AS (SELECT 1 AS a FROM shows) SELECT (SELECT a FROM x), "
+        "(WITH x AS (SELECT name FROM shows) SELECT COUNT(*) FROM x) FROM shows"
+    )
+    validate_and_limit_sql(
+        "WITH RECURSIVE r(n) AS (SELECT 1 FROM shows UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r"
+    )
+
+
 def test_allows_cte():
     sql = validate_and_limit_sql("WITH ranked AS (SELECT name FROM shows) SELECT name FROM ranked")
     assert sql.startswith("WITH")
@@ -83,6 +93,19 @@ def test_allows_ordinary_analytics(sql: str):
         "SELECT * FROM shows FOR SHARE",
         "WITH gone AS (DELETE FROM shows RETURNING *) SELECT * FROM gone",
         "SELECT unknown_function(name) FROM shows",
+        # A CTE named after a system table must not hide the real table.
+        "WITH pg_settings AS (SELECT name, setting FROM pg_settings) SELECT p.* FROM pg_settings p, shows",
+        "WITH \"PG_SHADOW\" AS (SELECT 1) SELECT (SELECT string_agg(usename, ',') FROM pg_shadow) AS v FROM shows",
+        "SELECT (SELECT 1 FROM pg_shadow), (WITH pg_shadow AS (SELECT 1) SELECT 1 FROM pg_shadow) FROM shows",
+        "WITH users AS (SELECT * FROM users) SELECT * FROM users, shows",
+        "SELECT (SELECT 1 FROM secrets), (WITH secrets AS (SELECT 1) SELECT 1 FROM secrets) FROM shows",
+        "SELECT x FROM shows, LATERAL (SELECT 1 AS x FROM pg_user) AS t",
+        "SELECT name FROM shows WHERE show_id IN (SELECT pid FROM pg_stat_activity)",
+        'SELECT name FROM "SHOWS"',
+        # Functions that turn a small query into a huge result.
+        "SELECT repeat('x', 100000000) AS v FROM shows",
+        "SELECT lpad('x', 100000000) AS v FROM shows",
+        "SELECT * FROM generate_series(1, 1000000000) AS g, shows",
         "SELEKT name FROM shows",
     ],
 )

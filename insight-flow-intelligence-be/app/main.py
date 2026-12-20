@@ -1,8 +1,9 @@
 import asyncio
 import logging
+import math
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -11,7 +12,8 @@ from . import __version__
 from .config import get_settings
 from .copilot import CopilotError, CopilotUnavailableError, run_copilot
 from .dashboard import get_overview_dashboard
-from .database import fetch_value
+from .database import close_pool, fetch_value
+from .rate_limit import RateLimiter
 from .schemas import (
     CopilotRequest,
     CopilotResponse,
@@ -34,6 +36,7 @@ async def lifespan(_: FastAPI):
         # container restarting in a loop.
         logger.exception("Could not prepare the database")
     yield
+    close_pool()
 
 
 app = FastAPI(
@@ -48,6 +51,9 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type"],
 )
+
+
+copilot_limiter = RateLimiter(settings.copilot_rate_limit_per_minute)
 
 
 @app.get("/health")
@@ -84,14 +90,21 @@ def overview() -> DashboardResponse:
         raise HTTPException(
             status_code=503,
             detail=(
-                "The dashboard data is not available. "
-                "Check that the database is running and the dataset is loaded."
+                "The dashboard data is not available. Check that the database is running and the dataset is loaded."
             ),
         ) from exc
 
 
 @app.post("/api/copilot/query", response_model=CopilotResponse)
-async def copilot_query(request: CopilotRequest) -> CopilotResponse:
+async def copilot_query(request: CopilotRequest, http_request: Request) -> CopilotResponse:
+    client = http_request.client.host if http_request.client else "unknown"
+    wait_seconds = copilot_limiter.retry_after(client)
+    if wait_seconds:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many Copilot requests. Please wait a moment and try again.",
+            headers={"Retry-After": str(math.ceil(wait_seconds))},
+        )
     try:
         return await run_in_threadpool(run_copilot, request.prompt)
     except CopilotError as exc:

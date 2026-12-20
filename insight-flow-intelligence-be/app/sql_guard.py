@@ -8,7 +8,9 @@ statement timeout and a row cap.
 """
 
 from sqlglot import exp, parse
-from sqlglot.errors import ParseError
+from sqlglot.errors import OptimizeError, ParseError
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+from sqlglot.optimizer.scope import traverse_scope
 
 from .config import get_settings
 
@@ -51,8 +53,17 @@ ALLOWED_ANONYMOUS_FUNCTIONS = frozenset(
 )
 
 # Never allowed, whatever sqlglot calls them: server administration, file and
-# large-object access, configuration, sleeping and remote connections.
+# large-object access, configuration, sleeping and remote connections, and
+# functions that can blow up a result to gigabytes from a tiny query.
 FORBIDDEN_FUNCTION_PREFIXES = (
+    "repeat",
+    "lpad",
+    "rpad",
+    "pad",
+    "generate_series",
+    "explodinggenerateseries",
+    "exploding_generate_series",
+    "array_fill",
     "pg_",
     "lo_",
     "dblink",
@@ -117,16 +128,39 @@ def _check_functions(expression: exp.Expression) -> None:
 
 
 def _check_tables(expression: exp.Expression) -> None:
-    cte_names = {cte.alias_or_name.lower() for cte in expression.find_all(exp.CTE)}
+    """Every table read anywhere must be one of the analytics tables.
+
+    Names are resolved per scope, the way PostgreSQL does it, so a CTE named
+    after a system table (``WITH pg_settings AS (...)``) cannot hide a real
+    reference to that table in its own body or in a sibling subquery.
+    """
+
+    for cte in expression.find_all(exp.CTE):
+        if cte.alias_or_name.lower().startswith("pg_"):
+            raise UnsafeQueryError("CTE names may not start with pg_")
+
+    try:
+        scopes = traverse_scope(expression)
+    except OptimizeError as exc:
+        raise UnsafeQueryError(f"Could not resolve the tables in the query: {exc}") from exc
+
     referenced_tables: set[str] = set()
-    for table in expression.find_all(exp.Table):
-        name = table.name.lower()
-        if not name:
-            raise UnsafeQueryError("Only analytics tables can be queried")
-        if table.args.get("catalog") or table.db.lower() not in ALLOWED_SCHEMAS:
-            raise UnsafeQueryError(f"Query references an unknown schema: {table.sql()}")
-        if name not in cte_names:
+    for scope in scopes:
+        for source in scope.sources.values():
+            if not isinstance(source, exp.Table):
+                continue
+            name = source.name
+            if not name:
+                raise UnsafeQueryError("Only analytics tables can be queried")
+            if source.args.get("catalog") or source.db not in ALLOWED_SCHEMAS:
+                raise UnsafeQueryError(f"Query references an unknown schema: {source.sql()}")
             referenced_tables.add(name)
+
+    # Anything that looks like a table but was not resolved above (and any
+    # system catalog name at all) is rejected outright.
+    for table in expression.find_all(exp.Table):
+        if not table.name or table.name.lower().startswith("pg_"):
+            raise UnsafeQueryError(f"Query references unknown tables: {table.name or '?'}")
 
     unknown_tables = referenced_tables - ALLOWED_TABLES
     if unknown_tables:
@@ -169,7 +203,9 @@ def validate_and_limit_sql(sql: str) -> str:
         raise UnsafeQueryError("Row locking clauses are not allowed")
 
     _check_functions(expression)
-    _check_tables(expression)
+    # Unquoted names fold to lower case and quoted names keep their case,
+    # exactly as PostgreSQL resolves them.
+    _check_tables(normalize_identifiers(expression.copy(), dialect="postgres"))
 
     expression = _apply_row_limit(expression, get_settings().max_query_rows)
     return expression.sql(dialect="postgres")

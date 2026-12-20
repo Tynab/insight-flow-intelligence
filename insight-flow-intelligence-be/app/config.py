@@ -22,6 +22,16 @@ class Settings(BaseSettings):
     frontend_origin: str = "http://localhost:3000"
     query_timeout_ms: int = Field(default=15_000, ge=100, le=300_000)
     max_query_rows: int = Field(default=500, ge=1, le=10_000)
+    # A single result row larger than this (as JSON) is refused.
+    max_row_bytes: int = Field(default=65_536, ge=1_024, le=10_485_760)
+    # Copilot queries run as this NOLOGIN role, which can only SELECT the
+    # analytics tables. The API's own account creates it. Empty turns it off.
+    query_role: str = "insightflow_reader"
+    db_pool_max_size: int = Field(default=10, ge=1, le=100)
+    # Whole budget for one Copilot request: planning, queries and insight.
+    copilot_timeout_seconds: float = Field(default=90.0, ge=5, le=600)
+    # Per client IP. 0 turns the limit off.
+    copilot_rate_limit_per_minute: int = Field(default=10, ge=0, le=10_000)
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

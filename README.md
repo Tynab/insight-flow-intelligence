@@ -96,6 +96,11 @@ Backend đọc biến môi trường (hoặc file `.env`):
 | `FRONTEND_ORIGIN` | `http://localhost:3000` | Origin được phép gọi API (có thể nhiều, cách nhau bằng dấu phẩy) |
 | `QUERY_TIMEOUT_MS` | `15000` | Giới hạn thời gian mỗi truy vấn |
 | `MAX_QUERY_ROWS` | `500` | Số dòng tối đa mỗi truy vấn trả về |
+| `MAX_ROW_BYTES` | `65536` | Kích thước tối đa của một dòng kết quả (tính theo JSON) |
+| `QUERY_ROLE` | `insightflow_reader` | Role chỉ đọc dùng để chạy truy vấn, tự tạo nếu tài khoản có quyền tạo role. Để trống thì tắt |
+| `DB_POOL_MAX_SIZE` | `10` | Số kết nối tối đa trong connection pool |
+| `COPILOT_TIMEOUT_SECONDS` | `90` | Tổng thời gian cho một câu hỏi Copilot: lập kế hoạch, truy vấn và viết nhận định |
+| `COPILOT_RATE_LIMIT_PER_MINUTE` | `10` | Số câu hỏi Copilot mỗi phút cho một địa chỉ IP (`0` là không giới hạn) |
 
 Frontend chỉ cần `NEXT_PUBLIC_API_URL`. Biến này được gắn vào lúc build, nên đổi địa chỉ API thì cần build lại.
 
@@ -106,17 +111,19 @@ Frontend chỉ cần `NEXT_PUBLIC_API_URL`. Biến này được gắn vào lúc
 | GET | `/health` | Trạng thái API, database và dữ liệu (`503` nếu database không kết nối được) |
 | GET | `/api/meta` | Tên ứng dụng, model, chế độ Copilot (`openai` hoặc `demo`) |
 | GET | `/api/dashboard/overview` | Dashboard tổng quan |
-| POST | `/api/copilot/query` | `{"prompt": "..."}`, trả về dashboard mới. `422` khi không tạo được visual nào, `502` khi OpenAI không phản hồi |
+| POST | `/api/copilot/query` | `{"prompt": "..."}`, trả về dashboard mới. `422` khi không tạo được visual nào, `429` khi hỏi quá nhiều, `502` khi OpenAI không phản hồi hoặc hết thời gian |
 
 ## Bảo mật truy vấn
 
 SQL do mô hình AI viết được coi là dữ liệu không tin cậy, nên có nhiều lớp chặn:
 
-1. **Kiểm tra cú pháp** (`app/sql_guard.py`, dùng sqlglot): chỉ nhận đúng một câu `SELECT` hoặc `WITH ... SELECT`, chỉ đọc 11 bảng phân tích trong schema `public`, chặn `INSERT/UPDATE/DELETE/DDL`, `SELECT INTO`, `FOR UPDATE/SHARE`, các hàm hệ thống như `pg_read_file`, `pg_sleep`, `set_config`, `lo_import`, `dblink`, và mọi hàm lạ không nằm trong danh sách cho phép.
-2. **Giới hạn số dòng:** `LIMIT` lớn hơn `MAX_QUERY_ROWS` hoặc không phải số cố định sẽ bị thay bằng `MAX_QUERY_ROWS`.
-3. **Giao dịch chỉ đọc:** mỗi truy vấn chạy trong transaction `READ ONLY`, có `statement_timeout`, và chỉ lấy tối đa `MAX_QUERY_ROWS` dòng.
+1. **Kiểm tra cú pháp** (`app/sql_guard.py`, dùng sqlglot): chỉ nhận đúng một câu `SELECT` hoặc `WITH ... SELECT`. Tên bảng được phân giải theo từng phạm vi như PostgreSQL, nên một CTE đặt trùng tên bảng hệ thống không che được bảng thật. Chỉ đọc được 11 bảng phân tích trong schema `public`. Chặn `INSERT/UPDATE/DELETE/DDL`, `SELECT INTO`, `FOR UPDATE/SHARE`, các hàm hệ thống như `pg_read_file`, `pg_sleep`, `set_config`, `lo_import`, `dblink`, các hàm có thể sinh dữ liệu khổng lồ như `repeat`, `lpad`, `generate_series`, và mọi hàm lạ không nằm trong danh sách cho phép.
+2. **Role chỉ đọc:** truy vấn chạy bằng role `QUERY_ROLE`, role này chỉ có quyền `SELECT` trên 11 bảng. Dù một câu SQL lọt qua bước 1, nó cũng không đọc được bảng hệ thống, file hay mật khẩu.
+3. **Giao dịch chỉ đọc và giới hạn tài nguyên:** transaction `READ ONLY`, `statement_timeout`, tối đa `MAX_QUERY_ROWS` dòng, mỗi dòng tối đa `MAX_ROW_BYTES`. Mọi giá trị được đổi sang JSON ngay trong database, nên một cột lạ (ví dụ `bytea`) không làm hỏng cả câu trả lời.
+4. **Không lộ dữ liệu qua lỗi:** lỗi database chỉ được báo theo loại (cột không tồn tại, lỗi chuyển kiểu, quá thời gian...), không gửi nguyên văn về trình duyệt.
+5. **Giới hạn gọi và thời gian:** mỗi IP chỉ được `COPILOT_RATE_LIMIT_PER_MINUTE` câu hỏi mỗi phút, mỗi câu hỏi có tổng thời gian `COPILOT_TIMEOUT_SECONDS`, các visual được truy vấn song song.
 
-Nên dùng một tài khoản PostgreSQL không phải superuser cho môi trường thật.
+Docker Compose mặc định chỉ mở cổng cho chính máy đang chạy (`BIND_ADDRESS=127.0.0.1`).
 
 ## Kiểm thử
 
@@ -137,6 +144,7 @@ CI trên GitHub Actions chạy: lint và test backend với PostgreSQL thật, l
 
 ## Giới hạn hiện tại
 
-- Chưa có đăng nhập hay phân quyền. Không nên mở API ra Internet khi đang có `OPENAI_API_KEY`, vì ai gọi được API cũng dùng được khoá đó.
+- Chưa có đăng nhập hay phân quyền. Nếu mở ra mạng (`BIND_ADDRESS=0.0.0.0`) khi đang có `OPENAI_API_KEY`, nên đặt sau reverse proxy có xác thực, vì ai gọi được API cũng dùng được khoá đó.
+- Giới hạn số lần gọi nằm trong bộ nhớ của từng tiến trình API. Chạy nhiều worker hoặc nhiều máy thì cần thêm giới hạn chung ở reverse proxy.
 - Các nút Share, Notifications, Settings và các mục Explore, Datasets, Metrics ở thanh bên mới là giao diện, chưa có chức năng.
 - Thay đổi bố cục dashboard chỉ lưu trong trình duyệt đến khi tải lại trang.

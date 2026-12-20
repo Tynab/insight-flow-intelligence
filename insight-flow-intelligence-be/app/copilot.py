@@ -1,11 +1,15 @@
 import json
 import logging
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
 
 from openai import OpenAI
 from psycopg import Error as DatabaseError
 
 from .config import get_settings
 from .dashboard import WidgetFieldError, execute_widget_plan
+from .database import RowTooLargeError
 from .schemas import CopilotInsight, CopilotPlan, CopilotResponse, WidgetPlan
 from .sql_guard import UnsafeQueryError, validate_and_limit_sql
 
@@ -20,13 +24,46 @@ class CopilotUnavailableError(RuntimeError):
     """The language model could not be reached or did not return a plan."""
 
 
-def _client() -> OpenAI:
+class Deadline:
+    """Time budget shared by every step of one Copilot request."""
+
+    def __init__(self, seconds: float):
+        self._end = time.monotonic() + seconds
+
+    def remaining(self) -> float:
+        return max(0.0, self._end - time.monotonic())
+
+
+# Steps that still need this much time are skipped instead of started.
+MIN_STEP_SECONDS = 2.0
+MAX_EVIDENCE_TEXT = 200
+VIETNAMESE_CHARS = re.compile("[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]", re.IGNORECASE)
+
+
+def _client(timeout: float) -> OpenAI:
     settings = get_settings()
+    # No automatic retry: a retry could silently double the time the user waits.
     return OpenAI(
         api_key=settings.openai_api_key,
-        timeout=settings.openai_timeout_seconds,
-        max_retries=1,
+        timeout=min(settings.openai_timeout_seconds, timeout),
+        max_retries=0,
     )
+
+
+def _is_vietnamese(text: str) -> bool:
+    return bool(VIETNAMESE_CHARS.search(text))
+
+
+def _failed_widgets_note(prompt: str, count: int) -> str:
+    if _is_vietnamese(prompt):
+        return f" Có {count} visual không thể tạo do truy vấn không hợp lệ."
+    return f" {count} visual(s) could not be created because their queries failed."
+
+
+def _short(value):
+    if isinstance(value, str) and len(value) > MAX_EVIDENCE_TEXT:
+        return value[:MAX_EVIDENCE_TEXT] + "…"
+    return value
 
 
 SCHEMA_CONTEXT = """
@@ -97,9 +134,9 @@ def _parsed_plan(response) -> CopilotPlan:
     raise ValueError("OpenAI did not return a dashboard plan")
 
 
-def _openai_plan(prompt: str) -> CopilotPlan:
+def _openai_plan(prompt: str, timeout: float = 60.0) -> CopilotPlan:
     settings = get_settings()
-    response = _client().responses.parse(
+    response = _client(timeout).responses.parse(
         model=settings.openai_model,
         reasoning={"effort": "low"},
         input=[
@@ -111,17 +148,17 @@ def _openai_plan(prompt: str) -> CopilotPlan:
     return _parsed_plan(response)
 
 
-def _openai_insight(prompt: str, plan: CopilotPlan, results: list) -> str:
+def _openai_insight(prompt: str, plan: CopilotPlan, results: list, timeout: float = 60.0) -> str:
     settings = get_settings()
     evidence = [
         {
             "title": widget.title,
             "description": widget.description,
-            "data": widget.data[:25],
+            "data": [{key: _short(value) for key, value in row.items()} for row in widget.data[:25]],
         }
         for widget in results
     ]
-    response = _client().responses.parse(
+    response = _client(timeout).responses.parse(
         model=settings.openai_model,
         reasoning={"effort": "low"},
         input=[
@@ -244,54 +281,100 @@ def _demo_plan(prompt: str) -> CopilotPlan:
 
 
 def _widget_error(exc: Exception) -> str:
-    if isinstance(exc, (UnsafeQueryError, WidgetFieldError)):
+    """A short reason for a failed visual that never echoes data or server details."""
+
+    if isinstance(exc, (UnsafeQueryError, WidgetFieldError, RowTooLargeError)):
         return str(exc)
+    if isinstance(exc, TimeoutError):
+        return "the query took too long"
     if isinstance(exc, DatabaseError):
-        # The first line names the problem (e.g. an unknown column) without
-        # dumping connection details or the whole server context.
-        return str(exc).strip().splitlines()[0] if str(exc).strip() else "query failed"
+        # PostgreSQL messages can quote values from the data (for example a
+        # failed cast), so only the error class is reported.
+        state = exc.sqlstate or ""
+        if state == "57014":
+            return "the query took too long"
+        if state.startswith("42"):
+            return "the query refers to a column or table that does not exist, or is invalid"
+        if state.startswith("22"):
+            return "the query hit a data conversion error"
+        if state.startswith("53") or state.startswith("54"):
+            return "the query needed too many resources"
+        return "the query failed"
     return "the query could not be run"
+
+
+def _run_widgets(plan: CopilotPlan, deadline: Deadline) -> tuple[list, list[str]]:
+    """Validate and run every widget concurrently within the deadline."""
+
+    results: list = [None] * len(plan.widgets)
+    errors: list[str] = []
+    runnable = []
+    for index, widget_plan in enumerate(plan.widgets):
+        try:
+            runnable.append((index, widget_plan, validate_and_limit_sql(widget_plan.sql)))
+        except UnsafeQueryError as exc:
+            errors.append(f"{widget_plan.title}: {_widget_error(exc)}")
+    if not runnable:
+        return [], errors
+
+    timeout_ms = int(deadline.remaining() * 1000)
+    executor = ThreadPoolExecutor(max_workers=min(len(runnable), 6), thread_name_prefix="widget")
+    try:
+        futures = {
+            executor.submit(execute_widget_plan, widget_plan, safe_sql, timeout_ms=timeout_ms): (
+                index,
+                widget_plan,
+            )
+            for index, widget_plan, safe_sql in runnable
+        }
+        done, pending = wait(futures, timeout=deadline.remaining())
+        for future in futures:
+            index, widget_plan = futures[future]
+            try:
+                if future in pending:
+                    raise TimeoutError
+                results[index] = future.result()
+            except Exception as exc:
+                logger.warning("Widget %r failed: %r", widget_plan.title, exc)
+                errors.append(f"{widget_plan.title}: {_widget_error(exc)}")
+    finally:
+        # Unfinished queries stop by themselves at their statement timeout.
+        executor.shutdown(wait=False, cancel_futures=True)
+    return [result for result in results if result is not None], errors
 
 
 def run_copilot(prompt: str) -> CopilotResponse:
     settings = get_settings()
+    deadline = Deadline(settings.copilot_timeout_seconds)
     mode = settings.copilot_mode
     if mode == "openai":
         try:
-            plan = _openai_plan(prompt)
+            plan = _openai_plan(prompt, timeout=deadline.remaining())
         except Exception as exc:
             logger.exception("OpenAI planner failed")
-            raise CopilotUnavailableError(
-                "Copilot could not plan this dashboard right now. Please try again."
-            ) from exc
+            raise CopilotUnavailableError("Copilot could not plan this dashboard right now. Please try again.") from exc
     else:
         plan = _demo_plan(prompt)
 
-    results = []
-    errors = []
-    for index, widget_plan in enumerate(plan.widgets):
-        try:
-            safe_sql = validate_and_limit_sql(widget_plan.sql)
-            results.append(execute_widget_plan(widget_plan, safe_sql, index))
-        except Exception as exc:
-            logger.warning("Widget %r failed: %s", widget_plan.title, exc)
-            errors.append(f"{widget_plan.title}: {_widget_error(exc)}")
+    if deadline.remaining() < MIN_STEP_SECONDS:
+        raise CopilotUnavailableError("Copilot ran out of time. Please try a simpler question.")
+    results, errors = _run_widgets(plan, deadline)
 
     if not results:
         detail = "; ".join(errors) or "No valid widgets were generated"
         raise CopilotError(detail)
 
     message = plan.message
-    if mode == "openai":
+    if mode == "openai" and deadline.remaining() >= MIN_STEP_SECONDS:
         try:
-            message = _openai_insight(prompt, plan, results)
+            message = _openai_insight(prompt, plan, results, timeout=deadline.remaining())
         except Exception:
             # The queried dashboard is still useful if the optional narrative
             # call fails or times out.
             logger.warning("OpenAI insight step failed", exc_info=True)
             message = plan.message
     if errors:
-        message += f" Có {len(errors)} visual không thể tạo do truy vấn không hợp lệ."
+        message += _failed_widgets_note(prompt, len(errors))
     return CopilotResponse(
         title=plan.dashboard_title,
         message=message,
