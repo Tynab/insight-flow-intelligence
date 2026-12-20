@@ -17,25 +17,19 @@ def _check_fields(plan: WidgetPlan, columns: set[str]) -> None:
         raise WidgetFieldError(f"query result has no column named {', '.join(missing)}")
 
 
-def _layout(index: int, chart_type: str) -> dict[str, int]:
-    if chart_type == "kpi":
-        return {"x": (index % 4) * 3, "y": 0, "w": 3, "h": 3}
-    chart_index = max(0, index - 4)
-    return {
-        "x": (chart_index % 2) * 6,
-        "y": 3 + (chart_index // 2) * 6,
-        "w": 6,
-        "h": 6,
-    }
-
-
 def execute_widget_plan(
     plan: WidgetPlan,
     sql: str,
-    index: int,
     include_sql: bool = True,
+    timeout_ms: int | None = None,
 ) -> WidgetResult:
-    data = fetch_all(sql)
+    """Run one validated query and package it as a widget.
+
+    Placement on the grid is left to the frontend, which arranges KPIs and
+    charts itself.
+    """
+
+    data = fetch_all(sql, timeout_ms=timeout_ms)
     if data:
         _check_fields(plan, set(data[0]))
     value_field = plan.value_field
@@ -53,7 +47,6 @@ def execute_widget_plan(
         number_format=plan.number_format,
         data=data,
         sql=sql if include_sql else None,
-        layout=_layout(index, plan.chart_type),
     )
 
 
@@ -161,10 +154,7 @@ OVERVIEW_PLANS = [
 
 
 def get_overview_dashboard() -> DashboardResponse:
-    widgets = [
-        execute_widget_plan(plan, plan.sql, index, include_sql=False)
-        for index, plan in enumerate(OVERVIEW_PLANS)
-    ]
+    widgets = [execute_widget_plan(plan, plan.sql, include_sql=False) for plan in OVERVIEW_PLANS]
     return DashboardResponse(
         title="TV Shows Intelligence",
         subtitle="Interactive overview of catalog, ratings, genres and releases",

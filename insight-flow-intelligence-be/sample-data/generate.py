@@ -86,9 +86,7 @@ def main() -> None:
             genres.append([show_id, genre_id])
         created_by.append([show_id, rng.randint(1, len(CREATORS))])
         companies.append([show_id, rng.randint(1, len(COMPANIES))])
-        countries.append(
-            [show_id, rng.choices(range(1, len(COUNTRIES) + 1), weights=[6, 3, 3, 2, 1, 1, 1])[0]]
-        )
+        countries.append([show_id, rng.choices(range(1, len(COUNTRIES) + 1), weights=[6, 3, 3, 2, 1, 1, 1])[0]])
 
     write(
         "shows",

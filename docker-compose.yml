@@ -28,7 +28,9 @@ services:
       # The fictional sample dataset is used unless TVSHOWS_DATA_DIR points at the real CSV files.
       - ${TVSHOWS_DATA_DIR:-./insight-flow-intelligence-be/sample-data/tvshows}:/data/tvshows:ro
     ports:
-      - "${API_PORT:-8000}:8000"
+      # Only this computer can reach the API by default. Set BIND_ADDRESS=0.0.0.0
+      # to expose it, ideally behind a reverse proxy that adds authentication.
+      - "${BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8000}:8000"
     depends_on:
       db:
         condition: service_healthy
@@ -40,7 +42,7 @@ services:
       args:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
     ports:
-      - "${WEB_PORT:-3000}:3000"
+      - "${BIND_ADDRESS:-127.0.0.1}:${WEB_PORT:-3000}:3000"
     depends_on:
       backend:
         condition: service_healthy

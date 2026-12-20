@@ -1,11 +1,11 @@
-import type { Widget } from "./types";
+import type { ApiWidget, Widget } from "./types";
 
 
 /**
  * Places KPI cards in a row across the top (up to four per row) and the other
  * visuals two per row below them. A lone last visual takes the full width.
  */
-export function arrangeWidgets(widgets: Widget[]): Widget[] {
+export function arrangeWidgets(widgets: ApiWidget[]): Widget[] {
   const kpis = widgets.filter((widget) => widget.chart_type === "kpi");
   const visuals = widgets.filter((widget) => widget.chart_type !== "kpi");
   const kpiWidth = kpis.length <= 2 ? 6 : kpis.length === 3 ? 4 : 3;

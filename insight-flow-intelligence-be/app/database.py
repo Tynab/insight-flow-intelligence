@@ -1,37 +1,114 @@
-from collections.abc import Sequence
-from typing import Any
+"""Database access for analytics queries.
 
-from psycopg import Connection, connect
-from psycopg.rows import dict_row
+Every query, including the ones written by the Copilot planner, goes through
+``fetch_all``. On top of the SQL guard it:
+
+* runs in a READ ONLY transaction with a statement timeout,
+* switches to the low-privilege ``query_role`` (SELECT on the analytics tables
+  only), so even a query that slipped past the guard cannot read system
+  catalogs, server files or other users' data,
+* returns at most ``max_query_rows`` rows, each at most ``max_row_bytes`` as
+  JSON, so one query cannot exhaust the API's memory,
+* converts every value to plain JSON (dates as ISO strings, bytea as hex),
+  so a single odd column cannot break the response.
+"""
+
+import logging
+import threading
+
+from psycopg import Connection, sql
+from psycopg_pool import ConnectionPool
 
 from .config import get_settings
 
+logger = logging.getLogger(__name__)
 
-def get_connection() -> Connection:
-    return connect(get_settings().database_url, row_factory=dict_row)
+_pool: ConnectionPool | None = None
+_pool_url: str | None = None
+_pool_lock = threading.Lock()
+_role_ready: dict[tuple[str, str], bool] = {}
 
 
-def fetch_all(sql: str, params: Sequence[Any] | None = None) -> list[dict]:
-    """Run one read-only query and return at most ``max_query_rows`` rows.
+class RowTooLargeError(ValueError):
+    """A result row is larger than ``max_row_bytes``."""
 
-    The transaction is READ ONLY and has a statement timeout, so even a query
-    that slipped past the SQL guard cannot write or run for long.
-    """
 
+def get_pool() -> ConnectionPool:
+    global _pool, _pool_url
     settings = get_settings()
-    with get_connection() as connection:
+    with _pool_lock:
+        if _pool is None or _pool_url != settings.database_url:
+            if _pool is not None:
+                _pool.close()
+            _pool = ConnectionPool(
+                settings.database_url,
+                min_size=1,
+                max_size=settings.db_pool_max_size,
+                open=True,
+                name="insightflow",
+            )
+            _pool_url = settings.database_url
+        return _pool
+
+
+def close_pool() -> None:
+    global _pool, _pool_url
+    with _pool_lock:
+        if _pool is not None:
+            _pool.close()
+        _pool = None
+        _pool_url = None
+
+
+def mark_query_role_ready(ready: bool) -> None:
+    settings = get_settings()
+    _role_ready[(settings.database_url, settings.query_role)] = ready
+
+
+def _use_query_role(connection: Connection, role: str) -> bool:
+    key = (get_settings().database_url, role)
+    if key not in _role_ready:
+        row = connection.execute(
+            "SELECT 1 FROM pg_roles WHERE rolname = %s AND pg_has_role(current_user, oid, 'USAGE')",
+            (role,),
+        ).fetchone()
+        _role_ready[key] = row is not None
+        if row is None:
+            logger.warning("Query role %r is not available; queries run as the API's own account", role)
+    return _role_ready[key]
+
+
+def _wrap(query: str, max_rows: int, max_row_bytes: int) -> str:
+    # Each row comes back as one JSON value; rows above the byte budget come
+    # back as NULL so the oversized value never leaves the server.
+    return (
+        "SELECT CASE WHEN octet_length(to_json(q)::text) <= "
+        f"{int(max_row_bytes)} THEN to_json(q) END AS row "
+        f"FROM ({query}) AS q LIMIT {int(max_rows)}"
+    )
+
+
+def fetch_all(query: str, timeout_ms: int | None = None) -> list[dict]:
+    settings = get_settings()
+    limit = settings.query_timeout_ms if timeout_ms is None else min(settings.query_timeout_ms, timeout_ms)
+    statement_timeout = max(1, limit)
+    with get_pool().connection() as connection:
         connection.read_only = True
         with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT set_config('statement_timeout', %s, true)",
-                (f"{settings.query_timeout_ms}ms",),
-            )
-            cursor.execute(sql, params)
-            return [dict(row) for row in cursor.fetchmany(settings.max_query_rows)]
+            if settings.query_role and _use_query_role(connection, settings.query_role):
+                cursor.execute(sql.SQL("SET LOCAL ROLE {}").format(sql.Identifier(settings.query_role)))
+            cursor.execute("SELECT set_config('statement_timeout', %s, true)", (f"{statement_timeout}ms",))
+            cursor.execute(_wrap(query, settings.max_query_rows, settings.max_row_bytes))
+            rows = []
+            for (row,) in cursor.fetchmany(settings.max_query_rows):
+                if row is None:
+                    raise RowTooLargeError(f"a result row is larger than {settings.max_row_bytes // 1024} KB")
+                rows.append(row)
+            return rows
 
 
-def fetch_value(sql: str, params: Sequence[Any] | None = None):
-    rows = fetch_all(sql, params)
+def fetch_value(query: str):
+    rows = fetch_all(query)
     if not rows:
         return None
     return next(iter(rows[0].values()))

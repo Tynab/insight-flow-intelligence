@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { api } from "../lib/api";
+import { api, COPILOT_TIMEOUT_MS, RequestCancelledError } from "../lib/api";
 
 
 afterEach(() => {
@@ -40,5 +40,40 @@ describe("api", () => {
   it("reports when the API cannot be reached", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
     await expect(api.meta()).rejects.toThrow("Cannot reach the InsightFlow API");
+  });
+});
+
+
+describe("cancelling and timeouts", () => {
+  it("reports a cancelled request as cancelled, not as an outage", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+        }),
+      ),
+    );
+    const controller = new AbortController();
+    const pending = api.copilot("top genres", controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toBeInstanceOf(RequestCancelledError);
+  });
+
+  it("gives up after the timeout with a clear message", async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    try {
+      timeoutSpy.mockReturnValue(AbortSignal.abort(new DOMException("Timeout", "TimeoutError")));
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((_url: string, init: RequestInit) =>
+          init.signal?.aborted ? Promise.reject(new DOMException("Timeout", "TimeoutError")) : new Promise(() => {}),
+        ),
+      );
+      await expect(api.copilot("top genres")).rejects.toThrow("took too long");
+      expect(timeoutSpy).toHaveBeenCalledWith(COPILOT_TIMEOUT_MS);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
   });
 });

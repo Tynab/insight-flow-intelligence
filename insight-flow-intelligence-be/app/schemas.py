@@ -57,7 +57,6 @@ class WidgetResult(BaseModel):
     number_format: NumberFormat = "number"
     data: list[dict]
     sql: str | None = None
-    layout: dict[str, int]
 
 
 class DashboardResponse(BaseModel):

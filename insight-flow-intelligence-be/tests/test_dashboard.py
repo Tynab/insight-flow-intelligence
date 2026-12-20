@@ -11,16 +11,16 @@ def test_overview_plans_pass_the_sql_guard():
 
 
 def test_kpi_falls_back_to_first_column(monkeypatch):
-    monkeypatch.setattr(dashboard, "fetch_all", lambda sql: [{"total": 42}])
+    monkeypatch.setattr(dashboard, "fetch_all", lambda sql, timeout_ms=None: [{"total": 42}])
     plan = WidgetPlan(title="Total", chart_type="kpi", sql="SELECT COUNT(*) AS total FROM shows")
 
-    result = dashboard.execute_widget_plan(plan, plan.sql, 0)
+    result = dashboard.execute_widget_plan(plan, plan.sql)
 
     assert result.value_field == "total"
 
 
 def test_chart_with_unknown_field_is_rejected(monkeypatch):
-    monkeypatch.setattr(dashboard, "fetch_all", lambda sql: [{"genre": "Drama", "shows": 3}])
+    monkeypatch.setattr(dashboard, "fetch_all", lambda sql, timeout_ms=None: [{"genre": "Drama", "shows": 3}])
     plan = WidgetPlan(
         title="Genres",
         chart_type="bar",
@@ -30,11 +30,11 @@ def test_chart_with_unknown_field_is_rejected(monkeypatch):
     )
 
     with pytest.raises(dashboard.WidgetFieldError, match="show_count"):
-        dashboard.execute_widget_plan(plan, plan.sql, 0)
+        dashboard.execute_widget_plan(plan, plan.sql)
 
 
 def test_sql_is_hidden_when_requested(monkeypatch):
-    monkeypatch.setattr(dashboard, "fetch_all", lambda sql: [{"value": 1}])
+    monkeypatch.setattr(dashboard, "fetch_all", lambda sql, timeout_ms=None: [{"value": 1}])
     plan = WidgetPlan(title="Total", chart_type="kpi", sql="SELECT COUNT(*) AS value FROM shows")
 
-    assert dashboard.execute_widget_plan(plan, plan.sql, 0, include_sql=False).sql is None
+    assert dashboard.execute_widget_plan(plan, plan.sql, include_sql=False).sql is None

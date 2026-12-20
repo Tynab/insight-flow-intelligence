@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 import { arrangeWidgets } from "./layout";
-import type { Widget } from "./types";
+import type { ApiWidget, Widget } from "./types";
 
 
 interface DashboardState {
@@ -14,8 +14,8 @@ interface DashboardState {
   loading: boolean;
   error: string | null;
   copilotMessage: string | null;
-  setOverview: (title: string, subtitle: string, widgets: Widget[]) => void;
-  replaceDashboard: (title: string, widgets: Widget[], message: string) => void;
+  setOverview: (title: string, subtitle: string, widgets: ApiWidget[]) => void;
+  replaceDashboard: (title: string, widgets: ApiWidget[], message: string) => void;
   updateLayout: (layouts: Array<{ i: string; x: number; y: number; w: number; h: number }>) => void;
   removeWidget: (id: string) => void;
   reset: () => void;
@@ -72,6 +72,7 @@ export const useDashboardStore = create<DashboardState>((set) => ({
       subtitle: state.initialSubtitle,
       copilotMessage: null,
       error: null,
+      loading: false,
     })),
   setLoading: (loading) => set({ loading }),
   setError: (error) => set({ error, loading: false }),

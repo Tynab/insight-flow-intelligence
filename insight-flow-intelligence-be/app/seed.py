@@ -1,9 +1,11 @@
 import logging
 from pathlib import Path
 
-from psycopg import connect
+from psycopg import Error as DatabaseError
+from psycopg import connect, sql
 
 from .config import get_settings
+from .database import mark_query_role_ready
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +109,38 @@ def _copy_csv(cursor, table: str, columns: str, csv_path: Path) -> None:
 SEED_LOCK_ID = 74_221_901
 
 
+def _prepare_query_role(connection, role: str) -> bool:
+    """Create the NOLOGIN read-only role used for analytics queries.
+
+    It may only SELECT the analytics tables, so a query running as this role
+    cannot read system catalogs, files or anything else. Returns False (and
+    the API keeps working as its own account) when the API's account is not
+    allowed to create roles.
+    """
+
+    if not role:
+        return False
+    ident = sql.Identifier(role)
+    try:
+        with connection.transaction():
+            exists = connection.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone()
+            if not exists:
+                connection.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(ident))
+            connection.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(ident))
+            connection.execute(
+                sql.SQL("GRANT SELECT ON {} TO {}").format(
+                    sql.SQL(", ").join(sql.Identifier(table) for table in TABLES), ident
+                )
+            )
+            is_member = connection.execute("SELECT pg_has_role(current_user, %s, 'USAGE')", (role,)).fetchone()[0]
+            if not is_member:
+                connection.execute(sql.SQL("GRANT {} TO CURRENT_USER").format(ident))
+    except DatabaseError as exc:
+        logger.warning("Could not prepare the read-only query role %r: %s", role, exc)
+        return False
+    return True
+
+
 def seed_database() -> bool:
     """Create the schema and load the CSV dataset once.
 
@@ -121,16 +155,14 @@ def seed_database() -> bool:
         with connection.cursor() as cursor:
             cursor.execute("SELECT pg_advisory_xact_lock(%s)", (SEED_LOCK_ID,))
             cursor.execute(SCHEMA_SQL)
+            mark_query_role_ready(_prepare_query_role(connection, settings.query_role))
             cursor.execute("SELECT COUNT(*) FROM shows")
             if cursor.fetchone()[0] > 0:
+                connection.commit()
                 logger.info("TV shows dataset already loaded")
                 return True
 
-            missing = [
-                str(data_dir / f"{table}.csv")
-                for table in TABLES
-                if not (data_dir / f"{table}.csv").is_file()
-            ]
+            missing = [str(data_dir / f"{table}.csv") for table in TABLES if not (data_dir / f"{table}.csv").is_file()]
             if missing:
                 connection.commit()
                 logger.warning(
